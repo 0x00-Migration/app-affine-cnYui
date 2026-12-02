@@ -1,10 +1,12 @@
 {
-  "name": "my-app",
+  "name": "affine",
   "private": true,
+  "version": "0.27.4",
   "type": "module",
   "scripts": {
     "dev": "acdev dev",
-    "build": "acdev build",
+    "prepare:runtime": "bash scripts/package-runtime.sh",
+    "build": "bun run prepare:runtime && acdev build",
     "check": "acdev check"
   },
   "devDependencies": {

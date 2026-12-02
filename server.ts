@@ -1,0 +1,401 @@
+import { launch } from "./src/launch.js";
+import { createServer, request } from "node:http";
+import { createConnection } from "node:net";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, createReadStream, openSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { generateKeyPairSync, createHash } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+const data = process.env.ACDE_APP_DATA;
+const sockets = process.env.ACDE_APP_SOCKETS;
+if (!data || !sockets)
+  throw Error("AFFiNE requires Dopame application data and private sockets");
+process.umask(0o077);
+const upstreamSocket = join(sockets, "affine.sock");
+let proxySocket = upstreamSocket;
+const children = new Set();
+let stopping = false;
+let status = "Preparing AFFiNE";
+let ready = false;
+let failure = false;
+
+function stop(code) {
+  if (stopping) return;
+  stopping = true;
+  for (const child of children) child.kill("SIGTERM");
+  setTimeout(() => process.exit(code), 1500).unref();
+}
+process.on("SIGTERM", () => stop(0));
+process.on("SIGINT", () => stop(0));
+
+function run(command, args, options = {}, service = false) {
+  const child = spawn(command, args, { stdio: "inherit", ...options });
+  children.add(child);
+  const done = new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.once("close", (code, signal) => {
+      children.delete(child);
+      if (!stopping && (code !== 0 || service))
+        reject(Error(command + " exited: " + (signal || code)));
+      else resolve();
+    });
+  });
+  if (service)
+    done.catch((error) => {
+      console.error(error);
+      stop(1);
+    });
+  return done;
+}
+
+function socketAvailable(path) {
+  return new Promise((resolve) => {
+    const socket = createConnection(path);
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+  });
+}
+
+async function waitForSocket(path) {
+  for (let i = 0; i < 180 && !stopping; i++) {
+    if (await socketAvailable(path)) return;
+    await delay(500);
+  }
+  throw Error("Service did not start: " + path);
+}
+
+async function unpack() {
+  const base = dirname(fileURLToPath(import.meta.url));
+  const assets = [join(base, "../web"), join(base, "public")].find((dir) =>
+    existsSync(join(dir, "runtime.sha256")),
+  );
+  if (!assets)
+    throw Error(
+      "Offline runtime missing. Run scripts/package-runtime.sh before acdev build.",
+    );
+  const digest = (
+    await readFile(join(assets, "runtime.sha256"), "utf8")
+  ).trim();
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw Error("Invalid runtime checksum");
+  const root = join(data, "runtime-" + digest);
+  if (existsSync(root)) return root;
+  const archive = join(assets, "runtime.tar.gz");
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(archive)) hash.update(chunk);
+  if (hash.digest("hex") !== digest) throw Error("Damaged runtime package");
+  const temp = await mkdtemp(join(data, ".install-"));
+  try {
+    await run("tar", ["-xzf", archive, "-C", temp, "--no-same-owner"]);
+    await rename(temp, root);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+  return root;
+}
+
+async function boot() {
+  await mkdir(data, { recursive: true, mode: 0o700 });
+  const root = await unpack();
+  const pg = join(root, "postgres");
+  const pgbin = join(pg, "usr/lib/postgresql/16/bin");
+  const env = { ...process.env, HOME: data, LC_ALL: "C", TZ: "UTC" };
+  const pgEnv = { env: { ...env, LD_LIBRARY_PATH: join(pg, "lib") } };
+  const pgdata = join(data, "postgres");
+  status = "Starting the local database";
+  if (!existsSync(join(pgdata, "PG_VERSION"))) {
+    const tmp = await mkdtemp(join(data, ".initdb-"));
+    try {
+      await run(
+        join(pgbin, "initdb"),
+        [
+          "-D",
+          tmp,
+          "-L",
+          join(pg, "usr/share/postgresql/16"),
+          "--username=affine",
+          "--encoding=UTF8",
+          "--locale=C",
+          "--auth-local=trust",
+          "--auth-host=reject",
+        ],
+        pgEnv,
+      );
+      await rename(tmp, pgdata);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+  run(
+    join(pgbin, "postgres"),
+    [
+      "-D",
+      pgdata,
+      "-k",
+      sockets,
+      "-c",
+      "listen_addresses=",
+      "-c",
+      "jit=off",
+      "-c",
+      "unix_socket_permissions=0700",
+    ],
+    pgEnv,
+    true,
+  );
+  await waitForSocket(join(sockets, ".s.PGSQL.5432"));
+  for (let i = 0; i < 100; i++) {
+    try {
+      await run(
+        join(pgbin, "pg_isready"),
+        ["-q", "-h", sockets, "-U", "affine", "-d", "postgres"],
+        pgEnv,
+      );
+      break;
+    } catch (error) {
+      if (i === 99) throw error;
+      await delay(300);
+    }
+  }
+  const redisSocket = join(sockets, "redis.sock");
+  const redisData = join(data, "redis");
+  await mkdir(redisData, { recursive: true });
+  run(
+    join(root, "redis/bin/redis-server"),
+    [
+      "--port",
+      "0",
+      "--unixsocket",
+      redisSocket,
+      "--unixsocketperm",
+      "700",
+      "--dir",
+      redisData,
+    ],
+    { env: { ...env, LD_LIBRARY_PATH: join(root, "redis/lib") } },
+    true,
+  );
+  await waitForSocket(redisSocket);
+  const config = join(data, ".affine/config");
+  await mkdir(config, { recursive: true });
+  const key = join(config, "private.key");
+  if (!existsSync(key))
+    await writeFile(
+      key,
+      generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export(
+        { type: "sec1", format: "pem" },
+      ),
+      { mode: 0o600, flag: "wx" },
+    );
+  const configPath = join(config, "config.json");
+  const settings = existsSync(configPath)
+    ? JSON.parse(await readFile(configPath, "utf8"))
+    : {};
+  settings.redis = {
+    ...settings.redis,
+    ioredis: { ...settings.redis?.ioredis, path: redisSocket },
+  };
+  await writeFile(configPath + ".tmp", JSON.stringify(settings));
+  await rename(configPath + ".tmp", configPath);
+  const app = join(root, "affine/app");
+  const node = join(root, "affine/bin/node");
+  const appEnv = {
+    ...env,
+    NODE_ENV: "production",
+    AFFINE_ENV: "production",
+    DEPLOYMENT_TYPE: "selfhosted",
+    DATABASE_URL:
+      "postgresql://affine@localhost/postgres?host=" +
+      encodeURIComponent(sockets),
+    AFFINE_SERVER_HOST: "acde.local",
+    AFFINE_SERVER_PORT: "3010",
+    AFFINE_SERVER_EXTERNAL_URL: "http://acde.local",
+    AFFINE_INDEXER_ENABLED: "false",
+    PRISMA_QUERY_ENGINE_LIBRARY: join(
+      app,
+      "node_modules/.prisma/client/libquery_engine-debian-openssl-3.0.x.so.node",
+    ),
+    PRISMA_SCHEMA_ENGINE_BINARY: join(
+      app,
+      "node_modules/@prisma/engines/schema-engine-debian-openssl-3.0.x",
+    ),
+    LISTEN_ADDR: "127.0.0.1",
+    AFFINE_HTTP_SOCKET: upstreamSocket,
+    LD_LIBRARY_PATH: join(root, "affine/lib"),
+    PATH: join(root, "affine/bin") + ":" + env.PATH,
+  };
+  const options = { env: appEnv, cwd: app };
+  status = "Applying AFFiNE migrations";
+  const marker = join(data, ".migrated-" + root.split("runtime-").pop());
+  if (!existsSync(marker)) {
+    await run(
+      node,
+      [join(app, "node_modules/prisma/build/index.js"), "migrate", "deploy"],
+      options,
+    );
+    await run(node, ["./dist/main.js", "run"], {
+      cwd: app,
+      env: { ...appEnv, SERVER_FLAVOR: "script" },
+    });
+    await writeFile(marker, "ok\n");
+  }
+  status = "Opening your workspace";
+  run(
+    node,
+    ["--require", join(root, "affine/upstream-listen.cjs"), "./dist/main.js"],
+    options,
+    true,
+  );
+  await waitForSocket(upstreamSocket);
+}
+
+// Dopame starts one Bun backend per desktop window. Keep a single database
+// and AFFiNE server for the profile, with a private HTTP proxy in each window.
+async function joinServices() {
+  await mkdir(data, { recursive: true, mode: 0o700 });
+  const owner = join(data, ".service-socket");
+  const lock = openSync(join(data, ".services.lock"), "a", 0o600);
+  while (!stopping) {
+    const claim = spawnSync("flock", ["-n", "3"], {
+      stdio: ["ignore", "ignore", "inherit", lock],
+    });
+    if (claim.error) throw claim.error;
+    if (claim.status === 0) {
+      ready = false;
+      await rm(owner, { force: true });
+      await boot();
+      proxySocket = upstreamSocket;
+      await writeFile(owner + ".tmp", upstreamSocket);
+      await rename(owner + ".tmp", owner);
+      ready = true;
+      return;
+    }
+    if (claim.status !== 1) throw Error("Could not lock AFFiNE services");
+    let peer;
+    try {
+      peer = await readFile(owner, "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (peer) {
+      proxySocket = peer;
+      // When the owning window closes, another open window takes its place.
+      while (!stopping && (await socketAvailable(peer))) {
+        ready = true;
+        await delay(1500);
+      }
+    }
+    ready = false;
+    status = "Connecting to the local AFFiNE server";
+    await delay(350);
+  }
+}
+
+const server = createServer((req, res) => {
+  if (req.url === "/_dopame/ready") {
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    });
+    res.end(JSON.stringify({ ready, failure, status }));
+    return;
+  }
+  const path = (req.url || "/").split("?")[0];
+  const documentPath = path === "/" || path.startsWith("/workspace/") ||
+    path === "/admin" || path.startsWith("/admin/");
+  const loadingPage = req.method === "GET" && documentPath &&
+    req.headers["x-dopame-document"] !== "upstream" &&
+    (path === "/" || (req.headers.accept || "").includes("text/html"));
+  if (loadingPage) {
+    res.writeHead(failure ? 503 : 200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    res.end(
+      "<!doctype html><meta charset=utf-8>" +
+        '<title>AFFiNE</title><main><h1>AFFiNE</h1><p role="status">' +
+        status +
+        "</p></main><script>(" +
+        launch.toString() +
+        ")()</script>",
+    );
+    return;
+  }
+  if (!ready) {
+    res.writeHead(503, { "retry-after": "1" });
+    res.end();
+    return;
+  }
+  const proxy = request(
+    {
+      socketPath: proxySocket,
+      method: req.method,
+      path: req.headers["x-dopame-document"] === "upstream" && path.startsWith("/workspace/")
+        ? "/" : req.url,
+      headers: {
+        ...req.headers,
+        host: "acde.local",
+        ...(req.headers.origin === "http://localhost"
+          ? { origin: "http://acde.local" }
+          : {}),
+      },
+    },
+    (reply) => {
+      res.writeHead(reply.statusCode ?? 502, reply.headers);
+      reply.pipe(res);
+    },
+  );
+  proxy.on("error", () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end();
+  });
+  res.on("close", () => proxy.destroy());
+  req.pipe(proxy);
+});
+server.on("upgrade", (req, client, head) => {
+  if (!ready) {
+    client.destroy();
+    return;
+  }
+  const peer = createConnection(proxySocket, () => {
+    const headers = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2)
+      headers.push(req.rawHeaders[i] + ": " + req.rawHeaders[i + 1]);
+    peer.write(
+      req.method +
+        " " +
+        req.url +
+        " HTTP/" +
+        req.httpVersion +
+        "\r\n" +
+        headers.join("\r\n") +
+        "\r\n\r\n",
+    );
+    if (head.length) peer.write(head);
+    peer.pipe(client);
+    client.pipe(peer);
+  });
+  client.on("error", () => peer.destroy());
+  peer.on("error", () => client.destroy());
+  client.on("close", () => peer.destroy());
+  peer.on("close", () => client.destroy());
+});
+server.listen(3000);
+joinServices().catch((error) => {
+  failure = true;
+  status = "AFFiNE could not start. See the application log for details.";
+  console.error(error);
+  for (const child of children) child.kill("SIGTERM");
+});
