@@ -1,4 +1,5 @@
 node_modules/
 .acde/
+runtime/
 public/runtime.tar.gz
 public/runtime.sha256

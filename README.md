@@ -4,7 +4,7 @@
 
 ## 构建
 
-在 Linux x86_64 安装 Bun 1.4 或更新版本、acdev 0.1.3、Docker、Python 3、GNU tar 和 gzip。首次构建需要网络访问 GitHub Container Registry、Docker Hub 和 Dopame SDK。
+在 Linux x86_64 安装 Bun 1.4 或更新版本、CES 版 `acdev`（1.2.3-ces.7+）、Docker、Python 3、curl、GNU tar 和 gzip。首次构建需要网络访问 GitHub Container Registry、Docker Hub、GitHub Releases（PatchELF 0.18.0）和 Dopame SDK。
 
 ```sh
 bun install --frozen-lockfile
@@ -13,7 +13,7 @@ acdev check --platform linux
 acdev build
 ```
 
-`scripts/package-runtime.sh` 从按 SHA-256 固定的镜像提取官方自托管服务、网页、Node.js 22、Linux Rust N-API 模块、Prisma 引擎、PostgreSQL 16、pgvector 和 Redis 7.2.4。构建机使用 Docker，安装后的应用直接在 Dopame 中启动这些进程。首次启动会在用户数据目录验证并解包运行文件，然后执行上游数据库迁移。请等到管理员设置页或工作区出现。
+`scripts/package-runtime.sh` 从按 SHA-256 固定的镜像提取官方自托管服务、网页、Node.js 22、Linux Rust N-API 模块、Prisma 引擎、PostgreSQL 16、pgvector 和 Redis 7.2.4，并将运行时打包到 `runtime/`（通过 `backend.files: ["runtime"]` 随后端一起分发）。在采用 Nix 的 Dopame 桌面上，数据库和服务套接字保存在该应用独占的持久化目录（`storage/app-affine/backend`）中，桌面异常注销后重新启动会自动清理残留私有套接字。首次启动时，随包的 [PatchELF 0.18.0](https://github.com/NixOS/patchelf/tree/0.18.0) 会将私有运行时中的 PostgreSQL、Redis、Node.js 和 Prisma Schema Engine 可执行文件适配到系统 glibc 加载器，其许可证随包提供，见 [PATCHELF-COPYING](third-party/PATCHELF-COPYING)。
 
 ## 安装到 Dopame OS
 
@@ -46,7 +46,25 @@ Dopame 的 Web 运行时暂不支持向 Worker 转移 MessagePort。适配层将
 
 ## 新功能与总管
 
-「在新窗口打开」通过 Dopame 的原生窗口接口打开当前文档，用于验证核心清单中的双窗口协同。本次提交只按迁移核心功能申报。尚未验证总管代操作，也未声明供总管调用的 actions。
+### 新增功能（4 项）
+
+1. **原生多窗口打开当前文档**：「在新窗口打开」通过 Dopame 的 `acde:open` 原生窗口接口打开当前文档，用于多窗口实时协同编辑。
+2. **当前文档一键导出 Markdown**：文档右下角 Dopame 工具栏提供 **导出 Markdown** 按钮，直接从当前 BlockSuite 文档模型提取标题、各级标题块、段落、列表与代码块，下载 `.md` 文件。
+3. **文档块统计与大纲浮层**：点击右下角 **大纲与统计**，实时统计当前文档的标题、段落、列表、代码块、白板便签容器数量，并展示标题大纲及当前页面/白板模式。
+4. **白板快捷便签**：切换到白板模式后，工具栏显示 **快捷便签** 按钮，可直接通过无障碍按钮快速向当前白板新增带文字的便签块。
+
+### 总管可操作与声明的 Actions
+
+启动页与工具栏提供明确的无障碍角色与名称，便于总管按语义操作。同时在 `acde.config.jsonc` 声明了 6 个供总管直接调用的 `actions`（启动页即刻注册处理函数、冷启动自动等待本地服务就绪并回报进度）：
+
+- `get_workspace_status`（只读）：查询当前登录状态、文档路径、标题、模式（`page`/`edgeless`）及块统计。
+- `create_doc`：在当前工作区新建文档、设置标题，并可批量写入标题、段落、项目列表与代码块（可选 `title`、`blocks`）。
+- `append_blocks`：向当前打开文档追加结构化内容块（`blocks`: `heading` / `paragraph` / `bulleted` / `code`）。
+- `add_edgeless_note`：自动切换到白板模式并在白板放置带指定文字的便签（`text`）。
+- `open_in_new_window`：在第二个 Dopame 原生窗口打开当前文档。
+- `export_doc_markdown`（只读）：提取当前文档的 Markdown 正文与块统计。
+
+验证方式：在已登录工作区的会话中运行 `acdev action affine get_workspace_status`、`acdev action affine create_doc '{"title":"Action Note","blocks":[{"type":"heading","text":"Overview"},{"type":"bulleted","text":"Item A"},{"type":"code","text":"console.log(1)"}]}'`、`acdev action affine add_edgeless_note '{"text":"Sticky from Boss"}'`、`acdev action affine export_doc_markdown`。
 
 ## AI 工具
 

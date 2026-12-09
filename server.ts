@@ -2,8 +2,10 @@ import { launch } from "./src/launch.js";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, createReadStream, openSync } from "node:fs";
+import { existsSync, createReadStream, openSync, readFileSync } from "node:fs";
 import {
+  chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -16,10 +18,22 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-const data = process.env.ACDE_APP_DATA;
-const sockets = process.env.ACDE_APP_SOCKETS;
-if (!data || !sockets)
+const configuredData = process.env.ACDE_APP_DATA;
+const configuredSockets = process.env.ACDE_APP_SOCKETS;
+if (!configuredData || !configuredSockets)
   throw Error("AFFiNE requires Dopame application data and private sockets");
+// On the Nix-based desktop each window has a private home. Only its
+// profile storage mount is shared across windows and survives closing the app.
+const standardLoader = "/lib64/ld-linux-x86-64.so.2";
+const nixLoader = existsSync(standardLoader)
+  ? undefined
+  : readFileSync("/proc/self/maps", "utf8").match(
+      /(\/nix\/store\/[^\s]+\/lib\/ld-linux-x86-64\.so\.2)(?:\s|$)/m,
+    )?.[1];
+const profile = join(dirname(dirname(configuredData)), "storage", "app-affine");
+const shared = nixLoader && existsSync(profile);
+const data = shared ? join(profile, "backend") : configuredData;
+const sockets = shared ? join(data, "run") : configuredSockets;
 process.umask(0o077);
 const upstreamSocket = join(sockets, "affine.sock");
 let proxySocket = upstreamSocket;
@@ -79,10 +93,8 @@ async function waitForSocket(path) {
 
 async function unpack() {
   const base = dirname(fileURLToPath(import.meta.url));
-  const assets = [join(base, "../web"), join(base, "public")].find((dir) =>
-    existsSync(join(dir, "runtime.sha256")),
-  );
-  if (!assets)
+  const assets = join(base, "runtime");
+  if (!existsSync(join(assets, "runtime.sha256")))
     throw Error(
       "Offline runtime missing. Run scripts/package-runtime.sh before acdev build.",
     );
@@ -90,7 +102,11 @@ async function unpack() {
     await readFile(join(assets, "runtime.sha256"), "utf8")
   ).trim();
   if (!/^[0-9a-f]{64}$/.test(digest)) throw Error("Invalid runtime checksum");
-  const root = join(data, "runtime-" + digest);
+  // A NixOS upgrade can replace the store path of the system loader.
+  const loaderKey = nixLoader
+    ? "-" + createHash("sha256").update(nixLoader).digest("hex").slice(0, 12)
+    : "";
+  const root = join(data, "runtime-" + digest + loaderKey);
   if (existsSync(root)) return root;
   const archive = join(assets, "runtime.tar.gz");
   const hash = createHash("sha256");
@@ -99,6 +115,22 @@ async function unpack() {
   const temp = await mkdtemp(join(data, ".install-"));
   try {
     await run("tar", ["-xzf", archive, "-C", temp, "--no-same-owner"]);
+    if (nixLoader) {
+      const patcher = join(temp, "patchelf");
+      await copyFile(join(assets, "patchelf"), patcher);
+      await chmod(patcher, 0o700);
+      const pgBin = "postgres/usr/lib/postgresql/16/bin/";
+      const programs = [
+        pgBin + "postgres",
+        pgBin + "initdb",
+        pgBin + "pg_isready",
+        "redis/bin/redis-server",
+        "affine/bin/node",
+        "affine/app/node_modules/@prisma/engines/schema-engine-debian-openssl-3.0.x",
+      ];
+      for (const program of programs)
+        await run(patcher, ["--set-interpreter", nixLoader, join(temp, program)]);
+    }
     await rename(temp, root);
   } finally {
     await rm(temp, { recursive: true, force: true });
@@ -108,11 +140,18 @@ async function unpack() {
 
 async function boot() {
   await mkdir(data, { recursive: true, mode: 0o700 });
+  await mkdir(sockets, { recursive: true, mode: 0o700 });
+  // The owner lock is held. An abrupt desktop logout can leave the
+  // previous listener's socket inode in the persistent directory.
+  if (!(await socketAvailable(upstreamSocket)))
+    await rm(upstreamSocket, { force: true });
   const root = await unpack();
   const pg = join(root, "postgres");
   const pgbin = join(pg, "usr/lib/postgresql/16/bin");
   const env = { ...process.env, HOME: data, LC_ALL: "C", TZ: "UTC" };
-  const pgEnv = { env: { ...env, LD_LIBRARY_PATH: join(pg, "lib") } };
+  const libraries = (...dirs) =>
+    [...dirs, ...(nixLoader ? [dirname(nixLoader)] : [])].join(":");
+  const pgEnv = { env: { ...env, LD_LIBRARY_PATH: libraries(join(pg, "lib")) } };
   const pgdata = join(data, "postgres");
   status = "Starting the local database";
   if (!existsSync(join(pgdata, "PG_VERSION"))) {
@@ -184,7 +223,12 @@ async function boot() {
       "--dir",
       redisData,
     ],
-    { env: { ...env, LD_LIBRARY_PATH: join(root, "redis/lib") } },
+    {
+      env: {
+        ...env,
+        LD_LIBRARY_PATH: libraries(join(root, "redis/lib"), join(pg, "lib")),
+      },
+    },
     true,
   );
   await waitForSocket(redisSocket);
@@ -233,7 +277,7 @@ async function boot() {
     ),
     LISTEN_ADDR: "127.0.0.1",
     AFFINE_HTTP_SOCKET: upstreamSocket,
-    LD_LIBRARY_PATH: join(root, "affine/lib"),
+    LD_LIBRARY_PATH: libraries(join(root, "affine/lib"), join(pg, "lib")),
     PATH: join(root, "affine/bin") + ":" + env.PATH,
   };
   const options = { env: appEnv, cwd: app };

@@ -8,7 +8,153 @@
   "size": [1200, 800],
   "heapMb": 1024,
   "multiple": true,
-  "backend": { "entry": "server.ts", "port": 3000 },
+  "backend": { "entry": "server.ts", "port": 3000, "files": ["runtime"] },
   "requests": ["edit-doc"],
-  "capabilities": { "open": ["affine"] }
+  "capabilities": { "open": ["affine"] },
+  "actions": [
+    {
+      "name": "get_workspace_status",
+      "description": "Inspect the current AFFiNE workspace session, active document path/title, editor mode (page or edgeless), and block statistics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "signedIn": { "type": "boolean" },
+          "path": { "type": "string" },
+          "title": { "type": "string" },
+          "mode": { "type": "string" },
+          "stats": { "type": "object" }
+        }
+      },
+      "annotations": { "readOnly": true },
+      "longRunning": true
+    },
+    {
+      "name": "create_doc",
+      "description": "Create a new document in the active AFFiNE workspace, set its title, and optionally append structured blocks (heading, paragraph, bulleted list, code).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Document title"
+          },
+          "blocks": {
+            "type": "array",
+            "description": "Optional blocks to append: [{type: 'heading'|'paragraph'|'bulleted'|'code', text: '...'}]",
+            "items": {
+              "type": "object",
+              "required": ["text"],
+              "properties": {
+                "type": { "type": "string" },
+                "text": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "title": { "type": "string" },
+          "blocksAdded": { "type": "number" }
+        }
+      },
+      "longRunning": true
+    },
+    {
+      "name": "append_blocks",
+      "description": "Append structured blocks (heading, paragraph, bulleted list, or code block) to the currently open AFFiNE document.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["blocks"],
+        "properties": {
+          "blocks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["text"],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "Block kind: heading, paragraph, bulleted, or code"
+                },
+                "text": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "blocksAdded": { "type": "number" }
+        }
+      },
+      "longRunning": true
+    },
+    {
+      "name": "add_edgeless_note",
+      "description": "Switch the current AFFiNE document to Edgeless whiteboard mode if needed and place a note with the given text.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Text to write inside the whiteboard note"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "mode": { "type": "string" },
+          "text": { "type": "string" }
+        }
+      },
+      "longRunning": true
+    },
+    {
+      "name": "open_in_new_window",
+      "description": "Open the currently viewed AFFiNE document in a second native Dopame desktop window for side-by-side live collaboration.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "opened": { "type": "boolean" },
+          "path": { "type": "string" }
+        }
+      },
+      "longRunning": true
+    },
+    {
+      "name": "export_doc_markdown",
+      "description": "Export the currently open AFFiNE document as clean Markdown along with block statistics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "path": { "type": "string" },
+          "markdown": { "type": "string" },
+          "stats": { "type": "object" }
+        }
+      },
+      "annotations": { "readOnly": true },
+      "longRunning": true
+    }
+  ]
 }
