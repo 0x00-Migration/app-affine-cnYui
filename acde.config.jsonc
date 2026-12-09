@@ -3,7 +3,7 @@
   "type": "app",
   "id": "affine",
   "label": "AFFiNE",
-  "icon": "editor",
+  "icon": "accessories-text-editor",
   "entry": "/",
   "size": [1200, 800],
   "heapMb": 1024,

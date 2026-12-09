@@ -31,9 +31,16 @@ const nixLoader = existsSync(standardLoader)
       /(\/nix\/store\/[^\s]+\/lib\/ld-linux-x86-64\.so\.2)(?:\s|$)/m,
     )?.[1];
 const profile = join(dirname(dirname(configuredData)), "storage", "app-affine");
-const shared = nixLoader && existsSync(profile);
+const shared = Boolean(nixLoader && existsSync(profile));
 const data = shared ? join(profile, "backend") : configuredData;
-const sockets = shared ? join(data, "run") : configuredSockets;
+// On Dopame OS each window has a private tmpfs /run namespace while ACDE_APP_DATA
+// is shared across windows of the app. Keep internal service sockets in data/run.
+const sharedRun = join(data, "run");
+const sockets =
+  shared || (configuredSockets.startsWith("/run/") && join(sharedRun, ".s.PGSQL.5432").length < 100)
+    ? sharedRun
+    : configuredSockets;
+const zoneinfoFallback = !existsSync("/usr/share/zoneinfo") && existsSync("/etc/zoneinfo");
 process.umask(0o077);
 const upstreamSocket = join(sockets, "affine.sock");
 let proxySocket = upstreamSocket;
@@ -103,9 +110,9 @@ async function unpack() {
   ).trim();
   if (!/^[0-9a-f]{64}$/.test(digest)) throw Error("Invalid runtime checksum");
   // A NixOS upgrade can replace the store path of the system loader.
-  const loaderKey = nixLoader
-    ? "-" + createHash("sha256").update(nixLoader).digest("hex").slice(0, 12)
-    : "";
+  const loaderKey =
+    (nixLoader ? "-" + createHash("sha256").update(nixLoader).digest("hex").slice(0, 12) : "") +
+    (zoneinfoFallback ? "-etz" : "");
   const root = join(data, "runtime-" + digest + loaderKey);
   if (existsSync(root)) return root;
   const archive = join(assets, "runtime.tar.gz");
@@ -130,6 +137,18 @@ async function unpack() {
       ];
       for (const program of programs)
         await run(patcher, ["--set-interpreter", nixLoader, join(temp, program)]);
+    }
+    if (zoneinfoFallback) {
+      const pgExe = join(temp, "postgres/usr/lib/postgresql/16/bin/postgres");
+      const bin = await readFile(pgExe);
+      const needle = Buffer.from("/usr/share/zoneinfo\0");
+      const repl = Buffer.from("/etc/zoneinfo\0\0\0\0\0\0\0");
+      const idx = bin.indexOf(needle);
+      if (idx !== -1) {
+        repl.copy(bin, idx);
+        await writeFile(pgExe, bin);
+        await chmod(pgExe, 0o755);
+      }
     }
     await rename(temp, root);
   } finally {
@@ -188,6 +207,8 @@ async function boot() {
       "listen_addresses=",
       "-c",
       "jit=off",
+      "-c",
+      "synchronous_commit=off",
       "-c",
       "unix_socket_permissions=0700",
     ],

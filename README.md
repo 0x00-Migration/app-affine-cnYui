@@ -81,6 +81,8 @@ Dopame 的 Web 运行时暂不支持向 Worker 转移 MessagePort。适配层将
 
 同日又使用 Codex CLI 0.160.1 连接官方 `acdev mcp --session vm`，在独立的 Dopame 测试虚拟机复测。首次设置接口返回 201，密码登录返回 200，并读到有效会话。在已有测试工作区新建文档，通过 BlockSuite 编辑接口写入标题、列表、代码和便签，再用 MCP 点击画笔并发送指针输入。在两个原生窗口分别编辑后，关闭两个窗口并重新启动应用，七项读回检查均通过（标题、列表、代码、便签、笔迹、两个窗口各自写入的文字）。开发控制台仍报告 Yjs 重复加载，本次双向同步和持久化检查均通过。
 
+2026-12-09，在最新官方 NixOS 系镜像 `dopameos-20261208-2-x86_64.qcow2`（`acdev 1.2.3-ces.10` / `acdes-0.2.1-ces.13`）中以干净数据目录复测：自动适配沙盒缺少 `/usr/share/zoneinfo`（回退 `/etc/zoneinfo`）、将私有服务套接字放入跨窗口共享的 `ACDE_APP_DATA/run`、PostgreSQL 16 + Redis 7.2.4 + Prisma 迁移与 AFFiNE 0.27.4 完整启动到 `/admin/setup`；冷启动调用 `acdev action affine get_workspace_status --session vm` 与 `export_doc_markdown` 均通过系统总管审计放行并返回 `{"ok": true}`。
+
 仓库最初在[热身期 #16](https://github.com/0x00-Migration/enroll/issues/16)领取，首次迁移推送发生在正式认领登记前。[正式赛 #93](https://github.com/0x00-Migration/enroll/issues/93)已由机器人确认归属，随后向同一仓库提交了复测记录。
 
 ## 上游与许可
